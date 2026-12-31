@@ -1,0 +1,13 @@
+id = "inv"
+name = "一键整理"
+version = "0.1.6"
+description = "0.1.6 leaves mod-drawn windows alone: a window whose title is not one of the game's own container titles (the maid's management panel, say) lays its slots out by its own art, so the buttons that the vanilla slot geometry would place are no longer drawn over it; R still sorts the backpack there. 0.1.5 makes sorting transactional: it writes filled slots first and clears empty ones last, and if any slot write is refused it restores every slot already written instead of leaving cleared slots behind. This stops items vanishing when another mod raises the stack limit above what the game's mod interface accepts. 0.1.3 squared the three buttons, 14 by 14 GUI pixels, drawn with the game's own button; the sort carries a single Z and the two moves carry hand-drawn up and down arrows. Inventory sorting: press R or tap the button to tidy the backpack; over a container, sort it, move the backpack in, or move the container out. Auto refill: when the held stack runs out the next matching stack comes out of the backpack."
+authors = ["NCLR mods"]
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+wasm_memory_mib = 128
+
+[wasm]
+sha512 = "0d1b0e1d07b2806269a2a9396e35a300915cc6014149a53ef58bc413935de79496911f474b8b024c1a65b9426e6d562170308fd607833c2a26faa44c5b996197"
+toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
