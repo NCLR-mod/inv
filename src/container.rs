@@ -1,5 +1,5 @@
-//! The container half of the client: sort the open container, and move the
-//! backpack in or out of it. All three run as ordinary clicks on the local
+//! The client-side sorter: sort the open container or backpack, and move the
+//! backpack in or out of it. All four actions run as ordinary clicks on the local
 //! player's open menu (`MenuRef::click`) — vanilla's own container clicks,
 //! with vanilla's stacking, slot rules and packets. Nothing is written
 //! behind the game's back, and a server that disagrees corrects as it always
@@ -10,14 +10,14 @@
 //! player's fast hands would. Sorting is surgery: the container's storage
 //! slots are read once, a complete click plan is built against a simulated
 //! copy of them, and only a plan that provably ends with the wanted layout is
-//! submitted — as one batch, and nothing at all otherwise. The plan is two
+//! queued, and nothing at all otherwise. The plan is two
 //! phases: merge partial stacks of one kind into as few stacks as possible,
 //! then order the kinds by item id. One empty cursor is the only buffer, and
 //! the walk is the classic cycle rotation: pick up, swap down the cycle,
-//! place into the slot that started it empty. Every click is a legal vanilla
-//! click, so whatever happens mid-plan, no item can ever be lost.
+//! place into the slot that started it empty. Slot and cursor checks stop stale
+//! plans; the actual server still determines the result of every click.
 //!
-//! The plan plays never as one giant batch but a few clicks per tick (see
+//! The plan plays one click per tick (see
 //! `pump_clicks`): a big container's plan can be a hundred clicks, and one
 //! hook call that plays them all would run past the engine's ~100 ms epoch
 //! budget and take the whole mod group down with it.
@@ -40,48 +40,73 @@ pub(crate) fn sortable(menu_type: &str) -> bool {
         || menu_type == "minecraft:hopper"
 }
 
-/// How many clicks of a queued plan one client tick may play. Small enough
-/// that one hook call is always a blink of work, big enough that a full
-/// chest sorts in a fraction of a second.
-const CLICKS_PER_TICK: usize = 8;
-
-/// The click plan playing out: the menu it plays on, the clicks left, and the
-/// confirmation to say when the last one lands.
-static QUEUE: Mutex<Option<(MenuRef, VecDeque<MenuClick>, &'static str)>> = Mutex::new(None);
-
-/// Lock a static table, reading through a poisoned lock rather than panicking
-/// on every later call.
-fn lock<T>(mutex: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// A planned sorting click records the exact state it expects and produces.
+struct Check {
+    slot: usize,
+    stack: Option<ItemStack>,
+    cursor: Option<ItemStack>,
 }
 
-/// Run one container action on the open menu the last screen draw showed.
-/// The click below refuses a menu whose screen has since gone, so a request
-/// racing a closed screen changes nothing and says so.
+impl Check {
+    fn matches(&self, host: &dyn ClientHost, menu: MenuRef) -> bool {
+        menu.slot(host, self.slot).is_some_and(|stack| stack == self.stack)
+            && menu.carried(host).is_some_and(|stack| stack == self.cursor)
+    }
+}
+
+struct Step {
+    click: MenuClick,
+    before: Option<Check>,
+    after: Option<Check>,
+}
+
+struct PendingCheck {
+    before: Check,
+    after: Check,
+    sent_at: u64,
+}
+
+struct ClickQueue {
+    menu: MenuRef,
+    clicks: VecDeque<Step>,
+    verify: Option<PendingCheck>,
+    done: &'static str,
+}
+
+static QUEUE: Mutex<Option<ClickQueue>> = Mutex::new(None);
+
+fn lock<T>(mutex: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn reset() {
+    *lock(&QUEUE) = None;
+}
+
+/// Use the real active menu, including a player's inventory on remote servers.
 pub fn run(host: &mut dyn ClientHost, action: Action) {
     if lock(&QUEUE).is_some() {
-        // A plan is already playing; its clicks are the menu's only truth
-        // right now, and a second plan against the same slots would meet it.
         button::say("上一个操作进行中");
         return;
     }
-    if host
-        .millis()
-        .saturating_sub(button::container_seen())
-        > 300
+    if host.observed_screen_id().is_none() || button::open_menu().is_none()
+        || host.millis().saturating_sub(button::inventory_seen()) > 300
     {
         return;
     }
-    let Some(menu) = button::open_menu() else {
+    let Some(menu) = host.local_player().and_then(|p| p.container_menu(host)) else {
         button::say("此界面暂不支持");
         return;
     };
+    if !matches!(menu.carried(host), Some(None)) {
+        button::say("请先放下手上的物品");
+        return;
+    }
     match action {
+        Action::SortBackpack => sort_menu(host, menu, false),
+        Action::SortContainer => sort_menu(host, menu, true),
         Action::Deposit => transfer(host, menu, true),
         Action::Withdraw => transfer(host, menu, false),
-        _ => sort_container(host, menu),
     }
 }
 
@@ -93,7 +118,7 @@ fn transfer(host: &mut dyn ClientHost, menu: MenuRef, into_container: bool) {
         button::say("此界面暂不支持");
         return;
     };
-    let mut clicks: Vec<MenuClick> = Vec::new();
+    let mut clicks: Vec<Step> = Vec::new();
     for (index, kind) in kinds.iter().enumerate() {
         // In: the backpack's 27 main slots only (the player's own numbers 9
         // to 35). Out: the container's own storage slots. The hotbar (0 to
@@ -104,7 +129,11 @@ fn transfer(host: &mut dyn ClientHost, menu: MenuRef, into_container: bool) {
             _ => false,
         };
         if wanted && matches!(menu.slot(host, index), Some(Some(_))) {
-            clicks.push(MenuClick::QuickMove { slot: index });
+            clicks.push(Step {
+                click: MenuClick::QuickMove { slot: index },
+                before: None,
+                after: None,
+            });
         }
     }
     if clicks.is_empty() {
@@ -122,82 +151,125 @@ fn transfer(host: &mut dyn ClientHost, menu: MenuRef, into_container: bool) {
     );
 }
 
-/// Play a few queued clicks per tick. Each small batch is its own hook call
-/// and its own vanilla click round-trip; the engine's per-call epoch budget
-/// is never in danger, however long the plan is.
+/// One vanilla click per client tick. Check the prior click and the next
+/// expected cursor/slot state before continuing, so server corrections do not
+/// cause a stale plan to act on unrelated stacks.
 pub fn pump_clicks(host: &mut dyn ClientHost) {
-    let mut guard = lock(&QUEUE);
-    let Some((menu, clicks, done)) = guard.as_mut() else {
+    let Some(mut queue) = lock(&QUEUE).take() else { return };
+    if host.observed_screen_id().is_none() || button::open_menu().is_none()
+        || host.millis().saturating_sub(button::inventory_seen()) > 300
+    {
         return;
-    };
-    let batch: Vec<MenuClick> = clicks.drain(..CLICKS_PER_TICK.min(clicks.len())).collect();
-    let done = *done;
-    let finished = clicks.is_empty();
-    let accepted = (*menu).click(host, &batch);
-    if !accepted {
-        *guard = None;
-        button::say("操作未被接受，已中止");
-    } else if finished {
-        *guard = None;
-        button::say(done);
     }
-}
-
-/// Hand a finished plan to the per-tick player.
-fn queue_clicks(menu: MenuRef, clicks: Vec<MenuClick>, done: &'static str) {
-    *lock(&QUEUE) = Some((menu, clicks.into(), done));
-}
-
-/// Sort the open container's storage slots. Only uniform grids (see
-/// `sortable`), only with an empty cursor: the plan below uses the cursor as
-/// its one buffer and a stack in hand has nowhere to go.
-fn sort_container(host: &mut dyn ClientHost, menu: MenuRef) {
-    let Some(menu_type) = button::open_menu_type() else {
-        button::say("此界面暂不支持");
+    if let Some(check) = queue.verify.take() {
+        if !check.after.matches(host, queue.menu) {
+            // Some clients apply a remote menu update only after the server
+            // replies. Wait for a still-unchanged slot/cursor without sending
+            // a second click; never retry a mutation against unknown state.
+            if check.before.matches(host, queue.menu)
+                && host.millis().saturating_sub(check.sent_at) < 600
+            {
+                queue.verify = Some(check);
+                *lock(&QUEUE) = Some(queue);
+                return;
+            }
+            button::say("物品状态发生变化，已中止；请放下鼠标上的物品");
+            return;
+        }
+    }
+    let Some(step) = queue.clicks.pop_front() else {
+        if matches!(queue.menu.carried(host), Some(None)) {
+            button::say(queue.done);
+        } else {
+            button::say("物品状态发生变化，请检查物品栏");
+        }
         return;
     };
-    if !sortable(&menu_type) {
+    if step.before.as_ref().is_some_and(|check| !check.matches(host, queue.menu))
+        || (step.before.is_none() && !matches!(queue.menu.carried(host), Some(None)))
+    {
+        button::say("物品状态发生变化，已中止；请放下鼠标上的物品");
+        return;
+    }
+    if !queue.menu.click(host, &[step.click]) {
+        button::say("服务器未接受操作，已中止");
+        return;
+    }
+    queue.verify = match (step.before, step.after) {
+        (Some(before), Some(after)) => Some(PendingCheck { before, after, sent_at: host.millis() }),
+        _ => None,
+    };
+    *lock(&QUEUE) = Some(queue);
+}
+
+fn queue_clicks(menu: MenuRef, clicks: Vec<Step>, done: &'static str) {
+    *lock(&QUEUE) = Some(ClickQueue { menu, clicks: clicks.into(), verify: None, done });
+}
+
+/// Read only the 27 storage slots (not the quickbar, armor or offhand).
+/// The menu's actual slot mapping matters: chest and player menu indices differ.
+fn backpack_slots(kinds: &[MenuSlotKind]) -> Option<Vec<usize>> {
+    let mut slots = [None; 27];
+    for (index, kind) in kinds.iter().enumerate() {
+        if let MenuSlotKind::Player(number) = kind {
+            if (9..=35).contains(number) {
+                let target = &mut slots[(*number - 9) as usize];
+                if target.replace(index).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    slots.into_iter().collect()
+}
+
+fn snapshot(host: &dyn ClientHost, menu: MenuRef, slots: &[usize]) -> Option<Vec<Option<ItemStack>>> {
+    slots.iter().map(|&index| menu.slot(host, index)).collect()
+}
+
+/// The box button retains its original behaviour: sort both grids. Their
+/// disjoint slot mappings share one click queue and each plan ends cursor-empty.
+fn sort_menu(host: &mut dyn ClientHost, menu: MenuRef, include_container: bool) {
+    if include_container && !button::open_menu_type().is_some_and(|kind| sortable(&kind)) {
         button::say("此类容器暂不支持整理");
-        return;
-    }
-    if matches!(menu.carried(host), Some(Some(_))) {
-        button::say("手上先放下物品");
         return;
     }
     let Some(kinds) = menu.slot_kinds(host) else {
         button::say("此界面暂不支持");
         return;
     };
-    let slots: Vec<usize> = kinds
-        .iter()
-        .enumerate()
-        .filter(|(_, kind)| matches!(kind, MenuSlotKind::Storage))
-        .map(|(index, _)| index)
-        .collect();
-    if slots.is_empty() {
-        button::say("此容器暂不支持整理");
-        return;
-    }
-    // One snapshot; the plan below is written against this copy alone.
-    let mut virt: Vec<Option<ItemStack>> = Vec::with_capacity(slots.len());
-    for &index in &slots {
-        match menu.slot(host, index) {
-            Some(stack) => virt.push(stack),
-            None => {
-                button::say("容器状态未知");
-                return;
-            }
-        }
-    }
-    let Some(clicks) = plan(host, &slots, &mut virt) else {
-        button::say("整理未能完成");
+    let Some(player_slots) = backpack_slots(&kinds) else {
+        button::say("无法识别完整的背包存储格");
         return;
     };
-    if clicks.is_empty() {
-        button::say("箱子已经是整理好的");
+    let mut grids = vec![player_slots];
+    if include_container {
+        let storage: Vec<_> = kinds.iter().enumerate()
+            .filter_map(|(index, kind)| matches!(kind, MenuSlotKind::Storage).then_some(index))
+            .collect();
+        if storage.is_empty() {
+            button::say("此容器暂不支持整理");
+            return;
+        }
+        grids.push(storage);
+    }
+    let mut all = Vec::new();
+    for slots in grids {
+        let Some(mut virt) = snapshot(host, menu, &slots) else {
+            button::say("容器状态未知");
+            return;
+        };
+        let Some(clicks) = plan(host, &slots, &mut virt) else {
+            button::say("整理未能完成");
+            return;
+        };
+        all.extend(clicks);
+    }
+    if all.is_empty() {
+        button::say("已经整理好了");
         return;
     }
-    queue_clicks(menu, clicks, "已整理箱子");
+    queue_clicks(menu, all, if include_container { "已整理背包与箱子" } else { "已整理背包" });
 }
 
 /// Build the whole click plan against `virt`, leaving `virt` at the wanted
@@ -206,8 +278,9 @@ fn plan(
     host: &dyn Host,
     slots: &[usize],
     virt: &mut [Option<ItemStack>],
-) -> Option<Vec<MenuClick>> {
-    let mut clicks: Vec<MenuClick> = Vec::new();
+) -> Option<Vec<Step>> {
+    let original = virt.to_vec();
+    let mut clicks: Vec<Step> = Vec::new();
     let mut cursor: Option<ItemStack> = None;
     let max_of = |item: ItemKey| host.max_stack_size(item).unwrap_or(64).max(1);
     // Each stack's maximum, read once: the loops below stay pure afterwards.
@@ -258,10 +331,10 @@ fn plan(
             }
             // Pick the source up, pour it into the accumulator, and put
             // whatever did not fit right back where it came from.
-            v_click(virt, &mut cursor, source, slots[source], &mut clicks, &max_of);
-            v_click(virt, &mut cursor, target, slots[target], &mut clicks, &max_of);
+            v_click(virt, &mut cursor, source, slots[source], &mut clicks, &max_of)?;
+            v_click(virt, &mut cursor, target, slots[target], &mut clicks, &max_of)?;
             if cursor.is_some() {
-                v_click(virt, &mut cursor, source, slots[source], &mut clicks, &max_of);
+                v_click(virt, &mut cursor, source, slots[source], &mut clicks, &max_of)?;
                 target = source;
             }
         }
@@ -336,18 +409,18 @@ fn plan(
             return None;
         };
         if j != i {
-            v_click(virt, &mut cursor, j, slots[j], &mut clicks, &max_of);
+            v_click(virt, &mut cursor, j, slots[j], &mut clicks, &max_of)?;
         }
         let mut t = i;
         loop {
             if virt[t].is_none() {
                 if cursor.is_some() {
-                    v_click(virt, &mut cursor, t, slots[t], &mut clicks, &max_of);
+                    v_click(virt, &mut cursor, t, slots[t], &mut clicks, &max_of)?;
                 }
                 fixed[t] = true;
                 break;
             }
-            v_click(virt, &mut cursor, t, slots[t], &mut clicks, &max_of);
+            v_click(virt, &mut cursor, t, slots[t], &mut clicks, &max_of)?;
             fixed[t] = true;
             let held = cursor.as_ref().and_then(|stack| {
                 groups.iter().position(|g| same_kind(g, stack))
@@ -367,7 +440,19 @@ fn plan(
             (Some(stack), Some(g)) => same_kind(stack, &groups[*g]),
             _ => false,
         });
-    settled.then_some(clicks)
+    (settled && cursor.is_none() && conserved(&original, virt)).then_some(clicks)
+}
+
+/// Check each distinct item/component group survives the simulated plan.
+fn conserved(before: &[Option<ItemStack>], after: &[Option<ItemStack>]) -> bool {
+    before.iter().flatten().all(|item| {
+        let sum = |slots: &[Option<ItemStack>]| -> u64 {
+            slots.iter().flatten().filter(|s| same_kind(s, item)).map(|s| u64::from(s.count())).sum()
+        };
+        sum(before) == sum(after)
+    }) && after.iter().flatten().all(|item| {
+        before.iter().flatten().any(|s| same_kind(s, item))
+    })
 }
 
 /// One vanilla left-click on the simulated slot `k`, emitting the real click
@@ -379,13 +464,10 @@ fn v_click(
     cursor: &mut Option<ItemStack>,
     k: usize,
     slot_number: usize,
-    clicks: &mut Vec<MenuClick>,
+    clicks: &mut Vec<Step>,
     max_of: &dyn Fn(ItemKey) -> u32,
-) {
-    clicks.push(MenuClick::Pickup {
-        slot: Some(slot_number),
-        button: MouseButton::Left,
-    });
+) -> Option<()> {
+    let before = Check { slot: slot_number, stack: virt[k].clone(), cursor: cursor.clone() };
     match (cursor.take(), virt[k].take()) {
         (None, stack) => *cursor = stack,
         (Some(held), None) => virt[k] = Some(held),
@@ -394,7 +476,7 @@ fn v_click(
                 let room = max_of(slot.item()).saturating_sub(slot.count());
                 let moved = held.count().min(room);
                 if moved > 0 {
-                    let _ = slot.grow(moved);
+                    slot.set_count(slot.count().checked_add(moved)?).ok()?;
                     *cursor = held.shrink(moved); // None when it emptied
                 } else {
                     *cursor = Some(held);
@@ -405,5 +487,38 @@ fn v_click(
                 *cursor = Some(slot);
             }
         }
+    }
+    let after = Check { slot: slot_number, stack: virt[k].clone(), cursor: cursor.clone() };
+    clicks.push(Step {
+        click: MenuClick::Pickup { slot: Some(slot_number), button: MouseButton::Left },
+        before: Some(before),
+        after: Some(after),
+    });
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_backpack_by_player_slot_not_container_index() {
+        let mut kinds = vec![MenuSlotKind::Storage];
+        kinds.extend((9..=35).rev().map(MenuSlotKind::Player));
+        kinds.push(MenuSlotKind::Player(0));
+        let slots = backpack_slots(&kinds).unwrap();
+        assert_eq!(slots, (1..=27).rev().collect::<Vec<_>>());
+        assert!(!slots.contains(&0));
+        assert!(!slots.contains(&28));
+    }
+
+    #[test]
+    fn rejects_incomplete_or_duplicate_backpack_mapping() {
+        let mut kinds: Vec<_> = (9..=34).map(MenuSlotKind::Player).collect();
+        assert!(backpack_slots(&kinds).is_none());
+        kinds.push(MenuSlotKind::Player(35));
+        assert!(backpack_slots(&kinds).is_some());
+        kinds.push(MenuSlotKind::Player(9));
+        assert!(backpack_slots(&kinds).is_none());
     }
 }

@@ -9,8 +9,7 @@
 //! container screen — furnace, anvil, crafting table — gets any button at
 //! all. R on a keyboard always sorts the backpack. Every press ends in one
 //! queued `Action`, run by the next
-//! client tick: the backpack sort travels to the server as one typed payload,
-//! the container actions run here as clicks (see `container`).
+//! client tick: all four actions use ordinary vanilla menu clicks (see `container`).
 //!
 //! Touches on a button are cancelled so the game's own touch controls never
 //! answer them; a press is cooled down so a held key or a double tap sends
@@ -22,12 +21,9 @@ use std::sync::{LazyLock, Mutex};
 use mod_api::{
     ClientHost, DrawContext, Flow, GuiRenderPostEvent, MenuRef, MenuSlotKind,
     ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, SoundPlay,
-    Text, ToServer, TouchInputEvent,
+    Text, TouchInputEvent,
 };
 use mod_api::text::TextContent;
-
-/// The client->server channel carrying a backpack-sort request.
-pub const SORT_CHANNEL: &str = "inv:sort_req";
 
 /// The vanilla key name of R (`Screen.keyPressed`'s own naming).
 const KEY_R: &str = "key.keyboard.r";
@@ -80,10 +76,6 @@ static LAST_SENT: AtomicU64 = AtomicU64::new(0);
 /// screen is actually over the world.
 static SCREEN_SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// `millis` of the last inventory screen that showed a container: the
-/// container actions only run while one is (still) up.
-static CONTAINER_SEEN: AtomicU64 = AtomicU64::new(0);
-
 /// The drawn buttons of the current screen, empty when none is up.
 static BUTTONS: LazyLock<Mutex<Vec<Btn>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
@@ -101,8 +93,8 @@ static GUI_SIZE: LazyLock<Mutex<[f32; 2]>> = LazyLock::new(|| Mutex::new([0.0; 2
 /// The confirmation line and when it ends, both from `millis`.
 static TOAST: LazyLock<Mutex<Option<(u64, &'static str)>>> = LazyLock::new(|| Mutex::new(None));
 
-/// The channel's sender, saved once at registration for the client hooks.
-static SENDER: Mutex<Option<ToServer<bool>>> = Mutex::new(None);
+/// The last client tick clock, for confirmations even after a long click plan.
+static CLOCK: AtomicU64 = AtomicU64::new(0);
 
 /// Lock a static table, reading through a poisoned lock rather than panicking
 /// on every later call: one hook panic must not break the mod for the session.
@@ -112,20 +104,25 @@ fn lock<T>(mutex: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Save the channel's sender at registration.
-pub fn install(sender: ToServer<bool>) {
-    *lock(&SENDER) = Some(sender);
+pub fn reset() {
+    *lock(&PENDING) = None;
+    *lock(&OPEN_MENU) = None;
+    *lock(&MENU_TYPE) = None;
+    *lock(&TOAST) = None;
+    lock(&BUTTONS).clear();
+    SCREEN_SEEN.store(0, Ordering::Relaxed);
+    LAST_SENT.store(0, Ordering::Relaxed);
+    CLOCK.store(0, Ordering::Relaxed);
+}
+
+pub fn inventory_seen() -> u64 {
+    SCREEN_SEEN.load(Ordering::Relaxed)
 }
 
 /// Show `msg` as the confirmation line for a while.
 pub fn say(msg: &'static str) {
-    let now = LAST_SENT.load(Ordering::Relaxed);
+    let now = CLOCK.load(Ordering::Relaxed);
     *lock(&TOAST) = Some((now + TOAST_MS, msg));
-}
-
-/// `millis` of the last container screen drawn.
-pub fn container_seen() -> u64 {
-    CONTAINER_SEEN.load(Ordering::Relaxed)
 }
 
 /// The open menu the last container screen showed.
@@ -232,29 +229,12 @@ pub fn on_touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> Flow 
 /// double tap runs once, not a stream of times. A queued click plan then
 /// plays out a few clicks per tick (see `container`).
 pub fn pump(host: &mut dyn ClientHost) {
+    let now = host.millis();
+    CLOCK.store(now, Ordering::Relaxed);
     if let Some(action) = lock(&PENDING).take() {
-        let now = host.millis();
         if now.saturating_sub(LAST_SENT.load(Ordering::Relaxed)) >= COOLDOWN_MS {
             LAST_SENT.store(now, Ordering::Relaxed);
-            match action {
-                Action::SortBackpack => {
-                    if let Some(sender) = lock(&SENDER).as_ref() {
-                        let _ = sender.send(host, &true);
-                    }
-                    say("已整理背包");
-                }
-                // A box's sort does the pair in one press: the backpack's own
-                // sort goes to the server, and the box's click plan plays out
-                // here. They touch different slots, so neither can undo the
-                // other.
-                Action::SortContainer => {
-                    if let Some(sender) = lock(&SENDER).as_ref() {
-                        let _ = sender.send(host, &true);
-                    }
-                    crate::container::run(host, Action::SortContainer);
-                }
-                other => crate::container::run(host, other),
-            }
+            crate::container::run(host, action);
         }
     }
     crate::container::pump_clicks(host);
@@ -267,30 +247,18 @@ pub fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
         lock(&BUTTONS).clear();
         *lock(&OPEN_MENU) = None;
         *lock(&MENU_TYPE) = None;
-        return;
-    }
-    // A window that a mod draws itself — the maid's management panel, for one
-    // — puts its slots wherever its own art puts them, and reports the plain
-    // chest panel the server opened underneath. Placing buttons by the game's
-    // own slot geometry would drop them on top of that art; leave such a
-    // window alone. R still sorts the backpack over it.
-    if event.screen.menu.is_some() && !vanilla_window(event.screen.title) {
-        lock(&BUTTONS).clear();
-        *lock(&OPEN_MENU) = None;
-        *lock(&MENU_TYPE) = None;
+        SCREEN_SEEN.store(0, Ordering::Relaxed);
         return;
     }
     SCREEN_SEEN.store(host.millis(), Ordering::Relaxed);
     *lock(&GUI_SIZE) = event.draw.size();
     *lock(&MENU_TYPE) = event.screen.menu.map(str::to_owned);
-    // The open menu (the player's own inventory on a screen without a
-    // container) is kept for the slot geometry below and for the container
-    // actions; the click that uses it later refuses a stale one on its own.
-    if let Some(player) = host.local_player() {
-        *lock(&OPEN_MENU) = player.container_menu(host);
-    }
-    if event.screen.menu.is_some() {
-        CONTAINER_SEEN.store(host.millis(), Ordering::Relaxed);
+    *lock(&OPEN_MENU) = host.local_player().and_then(|p| p.container_menu(host));
+    // Mod-drawn windows can have non-vanilla geometry. Keep the real menu
+    // for R's backpack sort, but don't draw buttons over their art.
+    if event.screen.menu.is_some() && !vanilla_window(event.screen.title) {
+        lock(&BUTTONS).clear();
+        return;
     }
     // Only the player's own inventory and box screens carry buttons: the
     // backpack's one sort above its ninth cell, a box's three in the band

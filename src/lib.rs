@@ -1,9 +1,8 @@
-//! 组内成员：一键整理 + 自动补货。
+//! 一键整理：纯客户端容器点击。
 //!
 //! 打开任意背包界面，按 R 或点窗口右上那列按钮，背包 27 个存储格（9..35）自己排好：
 //! 先合并同样的堆，再按物品 id 铺开；快捷栏、护甲、副手永远不动。对着容器时按钮多出
-//! 整理箱子、把背包存进去、把箱子取出来——全是原版的容器点击。补货在手上那摞耗尽或工具
-//! 磨穿时，从背包（其次快捷栏）把同样的一份递到手上。
+//! 整理箱子、把背包存进去、把箱子取出来——全是原版的容器点击，服务端不需要装模组。
 //!
 //! 本包自带全部实现，不依赖任何运行库包：独立成一个组，一份线性
 //! 内存、一份 std、一份 handler 表。
@@ -14,10 +13,8 @@ mod sort;
 
 use mod_api::{
     ClientHost, ClientTickPostEvent, Flow, GuiRenderPostEvent, Hooks,
-    PayloadId,
-    Registrar, RegistrationContext, ScreenKeyPressedPreEvent,
-    ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, ServerHost, ServerTickEvent,
-    ServerTickPhase, TouchInputEvent,
+    ClientLevelUnloadEvent, ScreenKeyPressedPreEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, TouchInputEvent,
 };
 
 #[derive(Default)]
@@ -25,15 +22,6 @@ struct Inventory;
 
 #[mod_api::horizon_mod]
 impl Hooks for Inventory {
-    /// 唯一一次注册：整理请求那条通道。
-    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
-        let sender = r.payload_handlers().registrar("1").play_to_server_typed::<bool>(
-            PayloadId(button::SORT_CHANNEL.to_owned()),
-            sort::handle_request,
-        );
-        button::install(sender);
-    }
-
     /// 每个客户端 tick 一次：把排队的整理请求发出去，并推进容器点击计划。
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
         button::pump(host);
@@ -75,14 +63,9 @@ impl Hooks for Inventory {
         button::draw(host, event)
     }
 
-    /// 服务端 tick 末尾：跑排队的整理与补货。
-    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
-        let ServerTickPhase::ServerTickEnd {
-            world_running: true,
-        } = event.phase
-        else {
-            return;
-        };
-        sort::run(host);
+    /// 切换世界时丢弃过期的菜单操作。
+    fn client_level_unload(&self, _: &mut dyn ClientHost, _: &mut ClientLevelUnloadEvent<'_>) {
+        button::reset();
+        container::reset();
     }
 }
